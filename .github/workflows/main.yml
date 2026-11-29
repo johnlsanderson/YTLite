@@ -46,7 +46,7 @@ on:
         default: false
 
       ipa_url:
-        description: "URL to the decrypted IPA file"
+        description: "URL to the decrypted IPA file or a ZIP containing one IPA"
         default: ""
         required: true
         type: string
@@ -129,13 +129,56 @@ jobs:
           fi
 
       - name: Download and validate IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
         run: |
-          wget "${{ inputs.ipa_url }}" --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
-          file_type=$(file --mime-type -b youtube.ipa)
-          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
-            echo "::error::Validation failed: The downloaded file is not a valid IPA. Detected type: $file_type."
-            exit 1
-          fi
+          wget --no-verbose --tries=3 --retry-connrefused -O youtube.ipa -- "$IPA_URL"
+          python3 - <<'PYTHON'
+          import os
+          import re
+          import shutil
+          import sys
+          import zipfile
+
+          def app_plists(archive):
+              return [entry for entry in archive.infolist()
+                      if not entry.is_dir() and
+                      re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', entry.filename)]
+
+          def require_ipa(archive):
+              if len(app_plists(archive)) != 1:
+                  raise ValueError('Expected exactly one Payload/*.app/Info.plist in the IPA.')
+
+          try:
+              with zipfile.ZipFile('youtube.ipa') as outer:
+                  if app_plists(outer):
+                      require_ipa(outer)
+                      wrapped = False
+                  else:
+                      candidates = [entry for entry in outer.infolist()
+                                    if not entry.is_dir()
+                                    and entry.filename.lower().endswith('.ipa')
+                                    and '__MACOSX' not in entry.filename.split('/')
+                                    and not entry.filename.rsplit('/', 1)[-1].startswith('._')]
+                      if len(candidates) != 1:
+                          raise ValueError('Expected a valid IPA or a ZIP containing exactly one IPA; '
+                                           f'found {len(candidates)} IPA files in the ZIP.')
+                      print('Extracting the IPA from the downloaded ZIP.')
+                      with outer.open(candidates[0]) as src, open('youtube-inner.ipa', 'wb') as dst:
+                          shutil.copyfileobj(src, dst)
+                      wrapped = True
+              if wrapped:
+                  with zipfile.ZipFile('youtube-inner.ipa') as inner:
+                      require_ipa(inner)
+                  os.replace('youtube-inner.ipa', 'youtube.ipa')
+              print('IPA archive structure validated.')
+          except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, NotImplementedError) as exc:
+              print(f'::error::IPA validation failed: {exc}', file=sys.stderr)
+              sys.exit(1)
+          finally:
+              if os.path.exists('youtube-inner.ipa'):
+                  os.remove('youtube-inner.ipa')
+          PYTHON
 
       - name: Patch Info.plist
         run: |
